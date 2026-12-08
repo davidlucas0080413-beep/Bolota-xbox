@@ -1,0 +1,259 @@
+name: Compilar Bolota
+on: [push, workflow_dispatch]
+jobs:
+  xbox:
+    runs-on: ubuntu-latest
+    container: free60/libxenon:latest
+    steps:
+      - name: Criar os arquivos do jogo
+        run: |
+          cat > pet.h <<'FIM_DO_ARQUIVO'
+          #ifndef PET_H
+          #define PET_H
+
+          /* Logica do bichinho, sem nada especifico de console.
+             Atributos vao de 0 a 100. */
+          typedef struct {
+              int fome;     /* 100 = satisfeito */
+              int saude;
+              int energia;
+              int diversao;
+              int moedas;
+          } Pet;
+
+          static int limitar(int v) { return v < 0 ? 0 : (v > 100 ? 100 : v); }
+
+          static void pet_iniciar(Pet *p) {
+              p->fome = p->saude = p->energia = p->diversao = 100;
+              p->moedas = 500;
+          }
+
+          /* Chamar de tempos em tempos */
+          static void pet_passar_tempo(Pet *p) {
+              p->fome = limitar(p->fome - 5);
+              p->energia = limitar(p->energia - 3);
+              p->diversao = limitar(p->diversao - 4);
+              if (p->fome == 0) p->saude = limitar(p->saude - 5);
+          }
+
+          /* Retorna 0 se nao houver moedas */
+          static int pet_comer(Pet *p, int preco, int fome, int saude) {
+              if (p->moedas < preco) return 0;
+              p->moedas -= preco;
+              p->fome = limitar(p->fome + fome);
+              p->saude = limitar(p->saude + saude);
+              return 1;
+          }
+
+          static void pet_dormir(Pet *p) { p->energia = 100; }
+
+          static void pet_brincar(Pet *p) {
+              if (p->energia < 10) return;
+              p->energia -= 10;
+              p->diversao = limitar(p->diversao + 20);
+              p->moedas += 15;
+          }
+
+          #endif
+          FIM_DO_ARQUIVO
+          cat > main.c <<'FIM_DO_ARQUIVO'
+          /* Bolota - bichinho virtual para Xbox 360 (libxenon) */
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <xenos/xenos.h>
+          #include <console/console.h>
+          #include <input/input.h>
+          #include <usb/usbmain.h>
+          #include <xenon_soc/xenon_power.h>
+          #include <time/time.h>
+          #include "pet.h"
+
+          #define FUNDO 0x00000000
+          #define TEXTO 0xFFFFFF00
+          #define CORPO 0x40C04000
+          #define LARGURA 20
+          #define ALTURA 10
+
+          static Pet pet;
+          static const char *aviso = "Oi! Eu sou a Bolota.";
+
+          /* Cada '#' vira um bloco colorido, '.' e vazio, o resto e o rosto */
+          static void desenhar_bolota(void) {
+              static const char *forma[] = {
+                  "....######....",
+                  "..##########..",
+                  ".############.",
+                  ".###o####o###.",
+                  "##############",
+                  "##############",
+                  ".############.",
+                  "..##########.."
+              };
+              int triste = pet.fome < 30 || pet.diversao < 30 || pet.saude < 30;
+              int l, c;
+              for (l = 0; l < 8; l++) {
+                  printf("        ");
+                  for (c = 0; c < 14; c++) {
+                      char p = forma[l][c];
+                      if (p == '#') console_set_colors(CORPO, TEXTO);
+                      else console_set_colors(FUNDO, TEXTO);
+                      printf("%s", p == 'o' ? "oo" : "  ");
+                  }
+                  console_set_colors(FUNDO, TEXTO);
+                  if (l == 5) printf("   %s", triste ? ":(" : ":)");
+                  printf("\n");
+              }
+          }
+
+          static void barra(const char *nome, int v) {
+              int i;
+              printf("  %-9s [", nome);
+              for (i = 0; i < 20; i++) printf("%c", i < v / 5 ? '=' : ' ');
+              printf("] %3d\n", v);
+          }
+
+          static void tela_casa(void) {
+              console_clrscr();
+              printf("\n  === BOLOTA ===   Moedas: %d\n\n", pet.moedas);
+              desenhar_bolota();
+              printf("\n");
+              barra("Fome", pet.fome);
+              barra("Saude", pet.saude);
+              barra("Energia", pet.energia);
+              barra("Diversao", pet.diversao);
+              printf("\n  %s\n\n", aviso);
+              printf("  A: comer (10)  B: dormir  X: jogar  Y: remedio (30)\n");
+              printf("  START: recomecar   BACK: sair\n");
+          }
+
+          static void tela_jogo(int jx, int fx, int fy, int pontos, int rodada) {
+              int l, c;
+              console_clrscr();
+              printf("\n  PEGUE A COMIDA   Pontos: %d   Caiu: %d/10\n\n", pontos, rodada);
+              for (l = 0; l < ALTURA; l++) {
+                  printf("  |");
+                  for (c = 0; c < LARGURA; c++) {
+                      if (l == ALTURA - 1 && c == jx) printf("U");
+                      else if (l == fy && c == fx) printf("@");
+                      else printf(" ");
+                  }
+                  printf("|\n");
+              }
+              printf("\n  Direcional: mover   B: voltar\n");
+          }
+
+          static void minijogo(void) {
+              struct controller_data_s c, antes;
+              int jx = LARGURA / 2, fx = rand() % LARGURA, fy = 0;
+              int pontos = 0, rodada = 0, t = 0, mudou = 1;
+
+              memset(&c, 0, sizeof c);
+              get_controller_data(&c, 0);
+              antes = c;
+
+              while (rodada < 10) {
+                  usb_do_poll();
+                  get_controller_data(&c, 0);
+                  if (c.b && !antes.b) break;
+                  if (c.left && !antes.left && jx > 0) { jx--; mudou = 1; }
+                  if (c.right && !antes.right && jx < LARGURA - 1) { jx++; mudou = 1; }
+                  antes = c;
+
+                  if (++t >= 20) { /* a comida cai a cada ~0,4 s */
+                      t = 0;
+                      mudou = 1;
+                      if (++fy >= ALTURA - 1) {
+                          if (fx == jx) pontos++;
+                          rodada++;
+                          fy = 0;
+                          /* proxima comida fica perto, para dar tempo de chegar */
+                          fx = (jx + rand() % 11 - 5 + LARGURA) % LARGURA;
+                      }
+                  }
+                  if (mudou) { tela_jogo(jx, fx, fy, pontos, rodada); mudou = 0; }
+                  mdelay(20);
+              }
+              pet.moedas += pontos * 5;
+              aviso = "Fim do jogo! Cada ponto valeu 5 moedas.";
+          }
+
+          int main(void) {
+              struct controller_data_s c, antes;
+              int t = 0, mudou = 1;
+
+              xenon_make_it_faster(XENON_SPEED_FULL);
+              xenos_init(VIDEO_MODE_AUTO);
+              console_init();
+              usb_init();
+              usb_do_poll();
+
+              pet_iniciar(&pet);
+              memset(&c, 0, sizeof c);
+              antes = c;
+
+              for (;;) {
+                  usb_do_poll();
+                  get_controller_data(&c, 0);
+
+                  if (c.back && !antes.back) break;
+                  if (c.start && !antes.start) {
+                      pet_iniciar(&pet);
+                      aviso = "Recomecando!";
+                      mudou = 1;
+                  }
+                  if (c.a && !antes.a) {
+                      aviso = pet_comer(&pet, 10, 20, 2) ? "Nham!" : "Sem moedas. Jogue com X.";
+                      mudou = 1;
+                  }
+                  if (c.b && !antes.b) { pet_dormir(&pet); aviso = "Zzz... descansada!"; mudou = 1; }
+                  if (c.y && !antes.y) {
+                      aviso = pet_comer(&pet, 30, 0, 30) ? "Remedio tomado." : "Sem moedas. Jogue com X.";
+                      mudou = 1;
+                  }
+                  if (c.x && !antes.x) {
+                      if (pet.energia < 10) aviso = "Muito cansada. Aperte B.";
+                      else {
+                          pet_brincar(&pet);
+                          srand(rand() + t);
+                          minijogo();
+                          get_controller_data(&c, 0);
+                      }
+                      mudou = 1;
+                  }
+                  antes = c;
+
+                  if (++t >= 250) { t = 0; pet_passar_tempo(&pet); mudou = 1; } /* ~5 s */
+                  if (mudou) { tela_casa(); mudou = 0; }
+                  mdelay(20);
+              }
+              return 0;
+          }
+          FIM_DO_ARQUIVO
+          cat > Makefile <<'FIM_DO_ARQUIVO'
+          include $(DEVKITXENON)/rules
+
+          CC = xenon-gcc
+          OBJCOPY = xenon-objcopy
+
+          all: bolota.elf32
+
+          main.o: main.c pet.h
+          	$(CC) -O2 -Wall $(MACHDEP) -I$(DEVKITXENON)/usr/include -c main.c -o main.o
+
+          bolota.elf: main.o
+          	$(CC) main.o $(MACHDEP) -L$(DEVKITXENON)/usr/lib -L$(DEVKITXENON)/xenon/lib/32 -T $(DEVKITXENON)/app.lds -lxenon -lm -o bolota.elf
+
+          bolota.elf32: bolota.elf
+          	$(OBJCOPY) -O elf32-powerpc --adjust-vma 0x80000000 bolota.elf bolota.elf32
+          FIM_DO_ARQUIVO
+      - name: Compilar
+        run: |
+          export DEVKITXENON=/usr/local/xenon
+          export PATH="$PATH:$DEVKITXENON/bin:$DEVKITXENON/usr/bin"
+          make
+          cp bolota.elf32 xenon.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bolota-xbox360
+          path: xenon.elf
